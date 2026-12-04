@@ -1,73 +1,24 @@
 //! Simulator coverage and the GATT/CoC measurement for NET-26.
-#![cfg(feature = "sim")]
 
-use std::task::{Context, Poll, Waker};
+use std::task::Poll;
 use std::time::Duration;
 
 use ao_network::{
-    AdvProfile, AppHello, BeaconFlags, Channel, ConnectError, LinkId, LinkTransport, LocalTag,
-    Network, NetworkConfig, NetworkEvent, PeerKey, ScanProfile, SendError, SimConfig, SimNode,
-    SimTransport, SimWorld, Transport, TransportCaps, TransportEvent,
+    AppHello, BeaconFlags, Channel, ConnectError, LinkId, LinkTransport, LocalTag, Network,
+    NetworkConfig, NetworkEvent, SendError, SimConfig, SimNode, SimTransport, SimWorld, Transport,
+    TransportEvent,
 };
+
+use crate::common::{Tap, drain_network, noop_cx};
 
 const SEED: u64 = 0x4C_26_C0_C0;
 const TICK: Duration = Duration::from_millis(1);
 const PAYLOAD: usize = 4 * 1024;
 const TOTAL: usize = 64 * 1024;
 
-/// Counts writes at the transport seam without changing behaviour.
-#[derive(Debug)]
-struct Counting<T> {
-    inner: T,
-    writes: usize,
-}
-
-impl<T: Transport> Transport for Counting<T> {
-    fn caps(&self) -> TransportCaps {
-        self.inner.caps()
-    }
-
-    fn link_transport(&self) -> LinkTransport {
-        self.inner.link_transport()
-    }
-
-    fn start(&mut self) {
-        self.inner.start();
-    }
-
-    fn stop(&mut self) {
-        self.inner.stop();
-    }
-
-    fn set_advertising(&mut self, profile: Option<AdvProfile>) {
-        self.inner.set_advertising(profile);
-    }
-
-    fn set_scanning(&mut self, profile: Option<ScanProfile>) {
-        self.inner.set_scanning(profile);
-    }
-
-    fn connect(&mut self, peer: PeerKey) -> LinkId {
-        self.inner.connect(peer)
-    }
-
-    fn disconnect(&mut self, link: LinkId) {
-        self.inner.disconnect(link);
-    }
-
-    fn write(&mut self, link: LinkId, chunk: Vec<u8>) {
-        self.writes += 1;
-        self.inner.write(link, chunk);
-    }
-
-    fn poll_event(&mut self, cx: &mut Context<'_>) -> Poll<TransportEvent> {
-        self.inner.poll_event(cx)
-    }
-}
-
 #[derive(Debug)]
 struct Node {
-    net: Network<Counting<SimTransport>>,
+    net: Network<Tap<SimTransport>>,
     id: ao_network::NodeId,
     events: Vec<NetworkEvent>,
 }
@@ -81,13 +32,7 @@ fn pair(world: &SimWorld, l2cap: bool) -> (Node, Node) {
             })
             .unwrap();
         let id = radio.node();
-        let mut net = Network::new(
-            NetworkConfig::default(),
-            Counting {
-                inner: radio,
-                writes: 0,
-            },
-        );
+        let mut net = Network::new(NetworkConfig::default(), Tap::new(radio));
         net.set_local_hello(LocalTag::new([tag; 16]), AppHello::new(Vec::new()).unwrap());
         net.set_beacon(
             [tag; 8],
@@ -109,11 +54,8 @@ fn pair(world: &SimWorld, l2cap: bool) -> (Node, Node) {
 }
 
 fn pump(world: &SimWorld, a: &mut Node, b: &mut Node) {
-    let mut cx = Context::from_waker(Waker::noop());
     for node in [a, b] {
-        while let Poll::Ready(event) = node.net.poll_event(&mut cx, world.now()) {
-            node.events.push(event);
-        }
+        drain_network(&mut node.net, world.now(), &mut node.events);
     }
 }
 
@@ -228,7 +170,7 @@ fn mixed_transports_cannot_link() {
     a.start();
     b.start();
     let link = a.connect(b.peer_key());
-    let mut cx = Context::from_waker(Waker::noop());
+    let mut cx = noop_cx();
     let mut outcome = None;
     for _ in 0..1_000 {
         world.advance(TICK);

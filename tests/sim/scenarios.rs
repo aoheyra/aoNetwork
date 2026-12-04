@@ -7,22 +7,18 @@
 //! `AO_SCENARIO_SEEDS=N` instead runs N seeds with seeded sizes, which the
 //! nightly workflow does in release mode. A failure names its seed and
 //! size, and the run replays from them exactly.
-#![cfg(feature = "sim")]
-// Each case simulates minutes of up to 50 nodes, which under Miri takes
-// hours; the code they drive is checked under Miri by the unit and
-// integration tests.
-#![cfg(not(miri))]
 
 use std::collections::{BTreeMap, VecDeque};
-use std::task::{Context, Poll, Waker};
+use std::task::Poll;
 use std::time::Duration;
 
 use ao_network::{
-    AdvProfile, AppHello, Beacon, BeaconFlags, Channel, DisconnectReason, FRAME_VERSION,
-    Fragmenter, Frame, Hello, LinkClass, LinkId, LinkRole, LocalTag, Network, NetworkConfig,
-    NetworkEvent, PeerKey, ScanProfile, SimConfig, SimNode, SimTransport, SimWorld, Transport,
-    TransportCaps, TransportEvent,
+    AppHello, Beacon, BeaconFlags, Channel, DisconnectReason, FRAME_VERSION, Fragmenter, Frame,
+    Hello, LinkClass, LinkId, LocalTag, Network, NetworkConfig, NetworkEvent, PeerKey, SimConfig,
+    SimNode, SimTransport, SimWorld, Transport, TransportEvent,
 };
+
+use crate::common::{Tap, drain_network, noop_cx};
 
 /// How often the networks are polled while settling. The simulator runs
 /// every scheduled event in order whatever the step, so this only bounds
@@ -68,55 +64,8 @@ fn next(state: &mut u64) -> u64 {
     z ^ (z >> 31)
 }
 
-/// A simulator radio that counts the inbound connections it is offered
-/// and keeps the beacon it last advertised.
-struct Watched {
-    radio: SimTransport,
-    inbound: usize,
-    advert: Option<[u8; 16]>,
-}
-
-impl Transport for Watched {
-    fn caps(&self) -> TransportCaps {
-        self.radio.caps()
-    }
-    fn start(&mut self) {
-        self.radio.start();
-    }
-    fn stop(&mut self) {
-        self.radio.stop();
-    }
-    fn set_advertising(&mut self, profile: Option<AdvProfile>) {
-        self.advert = profile.map(|p| p.beacon);
-        self.radio.set_advertising(profile);
-    }
-    fn set_scanning(&mut self, profile: Option<ScanProfile>) {
-        self.radio.set_scanning(profile);
-    }
-    fn connect(&mut self, peer: PeerKey) -> LinkId {
-        self.radio.connect(peer)
-    }
-    fn disconnect(&mut self, link: LinkId) {
-        self.radio.disconnect(link);
-    }
-    fn write(&mut self, link: LinkId, chunk: Vec<u8>) {
-        self.radio.write(link, chunk);
-    }
-    fn poll_event(&mut self, cx: &mut Context<'_>) -> Poll<TransportEvent> {
-        let event = self.radio.poll_event(cx);
-        if let Poll::Ready(TransportEvent::Connected {
-            role: LinkRole::Responder,
-            ..
-        }) = &event
-        {
-            self.inbound += 1;
-        }
-        event
-    }
-}
-
 struct Node {
-    net: Network<Watched>,
+    net: Network<Tap<SimTransport>>,
     key: PeerKey,
     /// Events since the last [`Mesh::take_events`].
     events: Vec<NetworkEvent>,
@@ -165,14 +114,7 @@ impl Mesh {
         for i in 0..n {
             let radio = world.add_node(SimNode::default()).unwrap();
             let key = radio.peer_key();
-            let mut net = Network::new(
-                config.clone(),
-                Watched {
-                    radio,
-                    inbound: 0,
-                    advert: None,
-                },
-            );
+            let mut net = Network::new(config.clone(), Tap::new(radio));
             let mut tag = next(&mut rng).to_be_bytes().repeat(2);
             // Distinct tags: the first byte is the index.
             tag[0] = u8::try_from(i).unwrap();
@@ -234,7 +176,7 @@ impl Mesh {
     }
 
     fn radio(&self, i: usize) -> ao_network::NodeId {
-        self.nodes[i].net.transport().radio.node()
+        self.nodes[i].net.transport().inner.node()
     }
 
     /// Moves a random node to a random position.
@@ -250,15 +192,12 @@ impl Mesh {
 
     /// Runs for `duration`, checking the degree cap after every tick.
     fn run(&mut self, duration: Duration) {
-        let mut cx = Context::from_waker(Waker::noop());
         let end = self.world.now() + duration;
         while self.world.now() < end {
             self.world.advance(self.tick);
             let now = self.world.now();
             for node in &mut self.nodes {
-                while let Poll::Ready(event) = node.net.poll_event(&mut cx, now) {
-                    node.events.push(event);
-                }
+                drain_network(&mut node.net, now, &mut node.events);
             }
             if let Some(abuser) = &mut self.abuser {
                 abuser.step();
@@ -568,7 +507,7 @@ const MTU: u16 = 247;
 
 impl Abuser {
     fn step(&mut self) {
-        let mut cx = Context::from_waker(Waker::noop());
+        let mut cx = noop_cx();
         while let Poll::Ready(event) = self.radio.poll_event(&mut cx) {
             match event {
                 TransportEvent::Connected { link, .. } => {

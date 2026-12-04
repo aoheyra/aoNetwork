@@ -41,8 +41,9 @@ TMPDIR=/home/Gaurav/tmp CARGO_TARGET_DIR=/home/Gaurav/tmp/aoNetwork-target \
   l2cap_coc_delivers -- --nocapture
 ```
 
-`tests/l2cap_sim_tests.rs`, seed `0x4C26C0C0` (`1277608128`), two nodes in
-range, `connect_latency = 200 ms`, `connect_jitter = 0`, `write_latency = 1 ms`,
+`tests/l2cap_sim_tests.rs` (since #116 `tests/sim/l2cap.rs`, run as
+`--test sim l2cap::l2cap_coc_delivers`), seed `0x4C26C0C0` (`1277608128`),
+two nodes in range, `connect_latency = 200 ms`, `connect_jitter = 0`, `write_latency = 1 ms`,
 default `NetworkConfig`, 64 KiB sent as sixteen 4 KiB `Bulk` payloads with
 credit flow control. GATT uses the default `SimNode` MTU of 247; CoC uses the
 default CoC MTU of 512. Writes are counted at the `Transport::write` seam.

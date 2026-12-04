@@ -1,9 +1,8 @@
 //! SimWorld behaviour through the public `Transport` API.
-#![cfg(feature = "sim")]
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::task::{Context, Poll, Wake, Waker};
+use std::task::{Context, Wake, Waker};
 use std::time::Duration;
 
 use ao_network::{
@@ -11,16 +10,9 @@ use ao_network::{
     ScanProfile, SimConfig, SimError, SimNode, SimTransport, SimWorld, Transport, TransportEvent,
 };
 
-const SECOND: Duration = Duration::from_secs(1);
+use crate::common::drain;
 
-fn drain(radio: &mut SimTransport) -> Vec<TransportEvent> {
-    let mut cx = Context::from_waker(Waker::noop());
-    let mut events = Vec::new();
-    while let Poll::Ready(event) = radio.poll_event(&mut cx) {
-        events.push(event);
-    }
-    events
-}
+const SECOND: Duration = Duration::from_secs(1);
 
 fn adv(byte: u8) -> Option<AdvProfile> {
     Some(AdvProfile {

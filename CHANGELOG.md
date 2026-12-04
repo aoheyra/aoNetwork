@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- The SimWorld tests (`scenarios.rs`, `sim_tests.rs`, `l2cap_sim_tests.rs`)
+  are one `tests/sim/` test binary with modules `scenarios`, `transport` and
+  `l2cap` (#116). Their copies of the polling loop and of two `Transport`
+  decorators are one `common` module with a single forwarding `Tap<T>`.
+  Seeds, cases and assertions are unchanged. Run the nightly suite with
+  `--test sim scenarios::`.
 - Advisory per-peer link hints (NET-16): `Network::set_link_hint(peer, LinkHintPreference)`,
   `clear_link_hint`, `link_hint` and `link_hints` take typed advice from aoMesh,
   bounded by `max_peers`, keyed by the opaque `PeerKey` and never enforced as a

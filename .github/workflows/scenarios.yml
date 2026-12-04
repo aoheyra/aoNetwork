@@ -27,6 +27,6 @@ jobs:
       - name: run every scenario on 512 seeded topologies
         # A failure names its seed and node count; the run replays from
         # them exactly.
-        run: cargo test --release --all-features --test scenarios
+        run: 'cargo test --release --all-features --test sim scenarios::'
         env:
           AO_SCENARIO_SEEDS: 512
