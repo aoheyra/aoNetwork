@@ -5,6 +5,8 @@
 //! `#[non_exhaustive]` so later issues (codec, transport, topology) can add
 //! variants without breaking downstream matches.
 
+use crate::{Channel, RateLimit};
+
 /// A configuration value failed validation.
 ///
 /// Returned by the `NetworkConfig::with_*` setters; no invalid configuration
@@ -16,6 +18,17 @@ pub enum ConfigError {
     /// `max_links` is outside the supported `min..=max` range.
     #[error("max_links must be in {min}..={max}, got {value}")]
     MaxLinksOutOfRange {
+        /// The rejected value.
+        value: u32,
+        /// Inclusive lower bound.
+        min: u32,
+        /// Inclusive upper bound.
+        max: u32,
+    },
+
+    /// `max_peers` is outside the supported `min..=max` range.
+    #[error("max_peers must be in {min}..={max}, got {value}")]
+    MaxPeersOutOfRange {
         /// The rejected value.
         value: u32,
         /// Inclusive lower bound.
@@ -38,6 +51,10 @@ pub enum ConfigError {
     /// `handshake_timeout` is zero, so the handshake could never time out.
     #[error("handshake_timeout must be greater than zero")]
     HandshakeTimeoutZero,
+
+    /// `reassembly_timeout` is zero, so no multi-chunk frame could complete.
+    #[error("reassembly_timeout must be greater than zero")]
+    ReassemblyTimeoutZero,
 
     /// `keepalive_interval` is zero, so keepalive would fire every instant.
     #[error("keepalive_interval must be greater than zero")]
@@ -71,6 +88,83 @@ pub enum ConfigError {
         /// Inclusive upper bound.
         max: usize,
     },
+
+    /// A channel's byte cap cannot hold one smallest frame and its slot.
+    #[error("{channel:?} cap must be at least {min} bytes, got {value}")]
+    ChannelCapTooSmall {
+        /// The channel.
+        channel: Channel,
+        /// The rejected value.
+        value: usize,
+        /// Inclusive lower bound.
+        min: usize,
+    },
+
+    /// The channel caps add up to more than `queue_cap`, the per-link
+    /// memory budget they share.
+    #[error("channel caps total {total} bytes, over queue_cap {queue_cap}")]
+    ChannelCapsOverQueueCap {
+        /// Sum of the four channel caps.
+        total: usize,
+        /// The current `queue_cap`.
+        queue_cap: usize,
+    },
+
+    /// A channel's receive window is outside `min..=max` bytes. The lower
+    /// bound is the current `max_frame`, so the largest frame a peer may
+    /// send always fits.
+    #[error("{channel:?} receive window must be in {min}..={max} bytes, got {value}")]
+    ReceiveWindowOutOfRange {
+        /// The channel.
+        channel: Channel,
+        /// The rejected value.
+        value: usize,
+        /// Inclusive lower bound (the current `max_frame`).
+        min: usize,
+        /// Inclusive upper bound.
+        max: usize,
+    },
+
+    /// `frame_limit` has a rate outside `1..=max` or a burst outside
+    /// `min_burst..=max`.
+    #[error(
+        "frame_limit needs a rate in 1..={max} and a burst in {min_burst}..={max}, got {limit:?}"
+    )]
+    FrameLimitOutOfRange {
+        /// The rejected limit.
+        limit: RateLimit,
+        /// Smallest allowed burst.
+        min_burst: u32,
+        /// Largest allowed rate and burst.
+        max: u32,
+    },
+
+    /// `byte_limit` has a rate outside `1..=max` or a burst outside
+    /// `min_burst..=max`.
+    #[error(
+        "byte_limit needs a rate in 1..={max} and a burst in {min_burst}..={max}, got {limit:?}"
+    )]
+    ByteLimitOutOfRange {
+        /// The rejected limit.
+        limit: RateLimit,
+        /// Smallest allowed burst: one chunk at the largest MTU.
+        min_burst: u32,
+        /// Largest allowed rate and burst.
+        max: u32,
+    },
+
+    /// `max_strikes` is zero, so a peer would be blacklisted before any
+    /// strike.
+    #[error("max_strikes must be at least 1")]
+    MaxStrikesZero,
+
+    /// `blacklist_duration` is zero, so a blacklist entry would end at once.
+    #[error("blacklist_duration must be greater than zero")]
+    BlacklistDurationZero,
+    /// `discovery_interval` is zero, so profile changes would not be
+    /// rate-limited at all.
+    #[error("discovery_interval must be greater than zero")]
+    DiscoveryIntervalZero,
 }
 
 /// A beacon payload failed structural validation.
@@ -104,6 +198,151 @@ pub enum BeaconError {
     },
 }
 
+/// A link frame failed structural validation.
+///
+/// Frames come from untrusted neighbours; every variant is a normal outcome
+/// of decoding hostile bytes. Variants carry lengths and header bytes only,
+/// never payload contents.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum FrameError {
+    /// The input is longer than the receiver's `max_frame`.
+    #[error("frame of {len} bytes exceeds max_frame {max}")]
+    Oversize {
+        /// Received length.
+        len: usize,
+        /// The receiver's limit.
+        max: usize,
+    },
+
+    /// The input ends before the frame does.
+    #[error("frame truncated")]
+    Truncated,
+
+    /// The sender uses a frame version this codec does not understand.
+    #[error("unsupported frame version: {version}")]
+    UnsupportedVersion {
+        /// Received version byte.
+        version: u8,
+    },
+
+    /// The type byte names no known frame.
+    #[error("unknown frame type: {frame_type:#04x}")]
+    UnknownType {
+        /// Received type byte.
+        frame_type: u8,
+    },
+
+    /// A `Data` frame names no known channel.
+    #[error("unknown channel: {channel}")]
+    UnknownChannel {
+        /// Received channel byte.
+        channel: u8,
+    },
+
+    /// A LEB128 length is overlong or overflows 64 bits.
+    #[error("malformed LEB128 length")]
+    InvalidVarint,
+
+    /// An `app_hello` blob is longer than allowed.
+    #[error("app_hello of {len} bytes exceeds {max}")]
+    AppHelloTooLong {
+        /// Received or supplied length.
+        len: usize,
+        /// The allowed maximum.
+        max: usize,
+    },
+
+    /// Bytes remain after a complete frame.
+    #[error("{extra} trailing bytes after frame")]
+    TrailingBytes {
+        /// Number of unread bytes.
+        extra: usize,
+    },
+}
+
+/// A chunk could not be produced or reassembled.
+///
+/// Every receive-side variant means the partial frame was dropped; the next
+/// frame must begin with a fresh START chunk.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum FragmentError {
+    /// The ATT MTU is outside the range a BLE stack may negotiate.
+    #[error("unsupported ATT MTU: {mtu}")]
+    InvalidMtu {
+        /// The rejected MTU.
+        mtu: u16,
+    },
+
+    /// A chunk carries no payload.
+    #[error("chunk has no payload")]
+    EmptyChunk,
+
+    /// A chunk's sequence number is not the next one expected.
+    #[error("chunk sequence gap: expected {expected}, got {actual}")]
+    SeqGap {
+        /// Expected sequence number.
+        expected: u8,
+        /// Received sequence number.
+        actual: u8,
+    },
+
+    /// A START chunk arrived while another frame was still in flight.
+    #[error("START received while a frame is in flight")]
+    StartWhileBusy,
+
+    /// A continuation chunk arrived with no frame in flight.
+    #[error("continuation received without START")]
+    MissingStart,
+
+    /// The frame would exceed the receiver's `max_frame`.
+    #[error("frame of {len} bytes exceeds max_frame {max}")]
+    TooLarge {
+        /// Bytes the frame would hold with this chunk.
+        len: usize,
+        /// The receiver's limit.
+        max: usize,
+    },
+
+    /// The frame did not complete within `reassembly_timeout`.
+    #[error("frame reassembly timed out")]
+    Timeout,
+}
+
+/// Why an outbound link never came up.
+///
+/// The mapping from Android status codes is specified in
+/// `docs/native-contract.md`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, thiserror::Error)]
+#[non_exhaustive]
+pub enum ConnectError {
+    /// The radio or our own timer gave up waiting.
+    #[error("connect timed out")]
+    Timeout,
+    /// We closed the link before it came up.
+    #[error("connect cancelled")]
+    Cancelled,
+    /// The peer refused or had no room.
+    #[error("connect rejected by peer")]
+    Rejected,
+    /// The peer could not be reached.
+    #[error("peer unreachable")]
+    Unreachable,
+    /// Connected, but service discovery or subscription failed.
+    #[error("link setup failed")]
+    SetupFailed,
+    /// The peer offers neither the aoheyra GATT service nor the CoC PSM.
+    #[error("peer lacks the aoheyra service or PSM")]
+    ServiceMissing,
+    /// The radio has no address for the peer (not seen in a scan).
+    #[error("peer unknown to the radio")]
+    PeerUnknown,
+    /// The radio is off or not permitted.
+    #[error("radio unavailable")]
+    RadioUnavailable,
+}
+
 /// Errors from network-level operations.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
@@ -115,6 +354,10 @@ pub enum NetError {
     /// A received discovery beacon is malformed or unsupported.
     #[error("invalid beacon: {0}")]
     InvalidBeacon(#[from] BeaconError),
+
+    /// A received link frame is malformed or unsupported.
+    #[error("invalid frame: {0}")]
+    InvalidFrame(#[from] FrameError),
 }
 
 /// A send could not be queued.
@@ -128,6 +371,13 @@ pub enum SendError {
     /// returned to the caller untouched so it can be retried or surfaced.
     #[error("send queue full; payload returned to the caller")]
     QueueFull(Vec<u8>),
+    /// The link is closing or closed. The payload is returned untouched.
+    #[error("link closed; payload returned to the caller")]
+    LinkClosed(Vec<u8>),
+    /// The payload's frame exceeds the peer's `max_frame`, so the peer
+    /// would reject it. The payload is returned untouched.
+    #[error("payload too large for the peer; payload returned to the caller")]
+    TooLarge(Vec<u8>),
 }
 
 impl SendError {
@@ -143,17 +393,19 @@ impl SendError {
     /// ```
     pub fn into_payload(self) -> Vec<u8> {
         match self {
-            Self::QueueFull(payload) => payload,
+            Self::QueueFull(payload) | Self::LinkClosed(payload) | Self::TooLarge(payload) => {
+                payload
+            }
         }
     }
 }
 
 /// Why a link came down.
 ///
-/// Handed to the owner of the link (and eventually mapped to Android status
-/// codes in NET-03) so the layer above can decide whether to reconnect,
-/// back off or report. `#[non_exhaustive]`: later issues add reasons as the
-/// state machine, guard and duplicate resolution land.
+/// Handed to the owner of the link so the layer above can decide whether to
+/// reconnect, back off or report. The mapping from Android status codes is
+/// specified in `docs/native-contract.md`. `#[non_exhaustive]`: later issues
+/// add reasons as the state machine, guard and duplicate resolution land.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum DisconnectReason {
@@ -161,20 +413,34 @@ pub enum DisconnectReason {
     Closed,
     /// The peer sent a `Bye` frame.
     Bye,
-    /// The handshake did not complete (timeout or rejection).
-    HandshakeFailed,
+    /// The handshake did not complete.
+    HandshakeFailed(HandshakeFailure),
     /// Keepalive saw `max_missed_pongs` consecutive missed pongs.
     KeepaliveTimeout,
     /// Malformed or unexpected traffic from the peer.
     ProtocolViolation,
-    /// The abuse guard struck or blacklisted the peer.
+    /// The peer sent faster than the link's frame or byte limit, or is
+    /// blacklisted.
     AbuseDetected,
     /// Evicted to stay within the degree cap.
     DegreeCap,
-    /// Lost a duplicate-link tie-break against a better link.
+    /// Lost the duplicate-link tie-break to another link with the same
+    /// peer, or the peer introduced itself with this node's own tag.
     Duplicate,
     /// The underlying transport or radio went away.
     TransportLost,
+}
+
+/// Why a handshake failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum HandshakeFailure {
+    /// The two sides share no link protocol version.
+    VersionMismatch,
+    /// The peer's `app_hello` exceeds `MAX_APP_HELLO`.
+    OversizeHello,
+    /// No valid `Hello` arrived within `handshake_timeout`.
+    Timeout,
 }
 
 #[cfg(test)]
@@ -222,7 +488,9 @@ mod tests {
         let reasons = [
             DisconnectReason::Closed,
             DisconnectReason::Bye,
-            DisconnectReason::HandshakeFailed,
+            DisconnectReason::HandshakeFailed(HandshakeFailure::VersionMismatch),
+            DisconnectReason::HandshakeFailed(HandshakeFailure::OversizeHello),
+            DisconnectReason::HandshakeFailed(HandshakeFailure::Timeout),
             DisconnectReason::KeepaliveTimeout,
             DisconnectReason::ProtocolViolation,
             DisconnectReason::AbuseDetected,

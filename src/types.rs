@@ -6,7 +6,7 @@
 
 /// Stable identifier of a link on *this* node.
 ///
-/// Allocated monotonically by the link manager and never sent on the wire:
+/// Allocated monotonically by the transport and never sent on the wire:
 /// each endpoint names the same connection with its own id, so ids are purely
 /// local. A `u64` keeps wrap-around out of reach for any realistic lifetime,
 /// including long fuzzing or simulation runs.
@@ -26,12 +26,13 @@
 /// assert_eq!(a.raw(), 1);
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct LinkId(u64);
 
 impl LinkId {
     /// Creates a `LinkId` from its raw representation.
     ///
-    /// Production callers get ids from the link manager; `new` exists for
+    /// Production callers get ids from the transport; `new` exists for
     /// tests, sim scripts and log/trace reconstruction.
     pub const fn new(raw: u64) -> Self {
         Self(raw)
@@ -62,6 +63,14 @@ impl LinkId {
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct PeerKey([u8; 16]);
+
+/// Serialized as 32 lowercase hex digits, as it appears in logs.
+#[cfg(feature = "serde")]
+impl serde::Serialize for PeerKey {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(&crate::observe::Hex(&self.0))
+    }
+}
 
 impl PeerKey {
     /// Creates a key from 16 opaque bytes.
@@ -116,16 +125,79 @@ impl From<[u8; 16]> for LocalTag {
     }
 }
 
+/// Advisory preference for forming a link with one radio peer (NET-16).
+///
+/// The layer above sets this through [`Network::set_link_hint`](crate::Network::set_link_hint)
+/// to say which neighbours it would benefit from. It is **advice only**:
+/// `aoMesh` never reserves a slot, evicts a link or changes the degree cap.
+/// `aoNetwork` alone applies the preference under its own admission rules.
+///
+/// The set is closed and bounded: a preference can only be `Deprioritize`,
+/// `Neutral` or `Prefer`, with ranks -1, 0 and 1. Ties are settled by
+/// signal score and then [`PeerKey`], never by arrival order.
+///
+/// # Example
+///
+/// ```
+/// use ao_network::LinkHintPreference;
+///
+/// assert_eq!(LinkHintPreference::default(), LinkHintPreference::Neutral);
+/// assert!(LinkHintPreference::Prefer > LinkHintPreference::Deprioritize);
+/// assert_eq!(LinkHintPreference::Prefer.rank(), 1);
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
+#[non_exhaustive]
+pub enum LinkHintPreference {
+    /// Try this peer after unhinted peers; it may still be linked when a
+    /// slot is free.
+    Deprioritize,
+    /// No advice: the ordinary topology rules decide. This is the default,
+    /// and what removal restores.
+    #[default]
+    Neutral,
+    /// Try this peer before unhinted peers and dial it without the
+    /// initiation delay, so a contact in range links sooner.
+    Prefer,
+}
+
+impl LinkHintPreference {
+    /// The bounded ordering used by topology: -1, 0 or 1.
+    pub const fn rank(self) -> i8 {
+        match self {
+            Self::Deprioritize => -1,
+            Self::Neutral => 0,
+            Self::Prefer => 1,
+        }
+    }
+}
+
 /// Which side of the connection opened the link.
 ///
 /// Decides who sends `Hello` first and how the handshake state machine
 /// (NET-10) is parameterised. The set is closed: BLE has exactly two roles.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub enum LinkRole {
     /// Opened the connection (BLE central side).
     Initiator,
     /// Accepted the connection (BLE peripheral side).
     Responder,
+}
+
+/// The radio channel a link carries its frames on.
+///
+/// GATT uses one ATT value per fragment; an L2CAP CoC uses a larger
+/// connection-oriented packet. The link protocol above this seam is the
+/// same on both, so no frame layout changes (NET-26).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
+#[non_exhaustive]
+pub enum LinkTransport {
+    /// GATT characteristics, one ATT value per fragment.
+    Gatt,
+    /// L2CAP connection-oriented channel, one packet per fragment.
+    L2capCoc,
 }
 
 /// The four scheduling channels every frame belongs to.
@@ -140,10 +212,22 @@ pub enum Channel {
     Control,
     /// Direct and broadcast packets: deficit round-robin, weight ~4.
     Message,
-    /// Latest-wins data such as location: coalescing, never `QueueFull`.
+    /// Latest-wins data such as location: coalescing, and oldest
+    /// waiting frames evicted under pressure, so it meets `QueueFull` only
+    /// with a payload larger than the whole channel cap.
     Telemetry,
     /// Sync transfers: deficit round-robin, weight ~1.
     Bulk,
+}
+
+impl Channel {
+    /// Every channel, in [`index`](Self::index) order.
+    pub(crate) const ALL: [Self; 4] = [Self::Control, Self::Message, Self::Telemetry, Self::Bulk];
+
+    /// Position in per-channel arrays.
+    pub(crate) fn index(self) -> usize {
+        self as usize
+    }
 }
 
 #[cfg(test)]
@@ -177,6 +261,18 @@ mod tests {
         assert_eq!(key.as_bytes(), tag.as_bytes());
         assert_eq!(key, PeerKey::from([5; 16]));
         assert_eq!(tag, LocalTag::from([5; 16]));
+    }
+
+    #[test]
+    fn hint_preferences_are_a_bounded_ordered_set() {
+        let all = [
+            LinkHintPreference::Deprioritize,
+            LinkHintPreference::Neutral,
+            LinkHintPreference::Prefer,
+        ];
+        assert_eq!(all.map(LinkHintPreference::rank), [-1, 0, 1]);
+        assert!(all.windows(2).all(|pair| pair[0] < pair[1]));
+        assert_eq!(LinkHintPreference::default(), LinkHintPreference::Neutral);
     }
 
     #[test]

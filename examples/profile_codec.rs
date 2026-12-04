@@ -1,9 +1,10 @@
 //! Deterministic workload for Valgrind and Callgrind profiling.
 
-use ao_network::{BEACON_LEN, Beacon, BeaconFlags, Channel, Frame, HelloFrame};
+use ao_network::{AppHello, BEACON_LEN, Beacon, BeaconFlags, Channel, Frame, Hello, LocalTag};
 
 const DEFAULT_ITERATIONS: usize = 100_000;
 const ENV_ITERATIONS: &str = "AONETWORK_PROFILE_ITERATIONS";
+const MAX_FRAME: usize = 16 * 1024;
 
 fn iterations_from_env() -> Result<usize, String> {
     let Ok(value) = std::env::var(ENV_ITERATIONS) else {
@@ -23,8 +24,15 @@ fn iterations_from_env() -> Result<usize, String> {
 fn main() -> Result<(), String> {
     let iterations = iterations_from_env()?;
 
-    let hello = HelloFrame::new(1, 1, 0x0102_0304, 16 * 1024, [9; 16], vec![1, 2, 3, 4, 5])
-        .map_err(|error| format!("profile fixture must be valid: {error}"))?;
+    let hello = Hello {
+        proto_min: 1,
+        proto_max: 1,
+        caps: 0,
+        max_frame: MAX_FRAME as u32,
+        tag: LocalTag::new([9; 16]),
+        app_hello: AppHello::new(vec![1, 2, 3, 4, 5])
+            .map_err(|error| format!("profile fixture must be valid: {error}"))?,
+    };
 
     let beacon = Beacon {
         flags: BeaconFlags {
@@ -51,16 +59,22 @@ fn main() -> Result<(), String> {
             }
         };
 
-        let encoded = frame
-            .encode()
-            .map_err(|error| format!("profile frame must encode: {error}"))?;
-        let decoded = Frame::decode(&encoded)
+        let encoded = frame.encode();
+        let decoded = Frame::decode(&encoded, MAX_FRAME)
             .map_err(|error| format!("profile frame must decode: {error}"))?;
         checksum = checksum.wrapping_add(match decoded {
-            Frame::Hello(hello) => hello.app_hello.len() as u64,
+            Frame::Hello(hello) => hello.app_hello.as_bytes().len() as u64,
             Frame::Data { payload, .. } => payload.len() as u64,
             Frame::Ping | Frame::Pong | Frame::Bye => 0,
-            Frame::Credit { reserved } => reserved as u64,
+            Frame::Credit { channel, credits } => {
+                let channel_index = match channel {
+                    Channel::Control => 0,
+                    Channel::Message => 1,
+                    Channel::Telemetry => 2,
+                    Channel::Bulk => 3,
+                };
+                channel_index + credits as u64
+            }
         });
 
         let beacon_bytes = beacon.encode();
@@ -70,11 +84,9 @@ fn main() -> Result<(), String> {
             .wrapping_add(beacon_bytes.len() as u64)
             .wrapping_add(decoded_beacon.degree as u64);
 
-        let ping = Frame::Ping
-            .encode()
-            .map_err(|error| format!("ping must encode: {error}"))?;
-        let ping_decoded =
-            Frame::decode(&ping).map_err(|error| format!("ping must decode: {error}"))?;
+        let ping = Frame::Ping.encode();
+        let ping_decoded = Frame::decode(&ping, MAX_FRAME)
+            .map_err(|error| format!("ping must decode: {error}"))?;
         checksum = checksum.wrapping_add(match ping_decoded {
             Frame::Ping => 1,
             _ => 0,
