@@ -229,24 +229,29 @@ python3 .github/scripts/instructions.py count counts.json
 # 3 simulated nodes exchanging data (after NET-12)
 cargo run --example sim_chat
 
-# The scenario suite on N seeded topologies instead of CI's fixed cases
-AO_SCENARIO_SEEDS=64 cargo test --release --test scenarios
+# Fuzzing (after NET-07; nightly toolchain)
+cargo +nightly fuzz run frame_decode
 
-# The seeded GATT/CoC comparison behind NET-26
-cargo test --release --all-features --test l2cap_sim_tests \
-  l2cap_coc_delivers -- --nocapture
-
-# Fuzzing is centralised in aoheyra-fuzz; see its README for targets and commands
-# https://github.com/aoheyra/aoheyra-fuzz
+# Linux: memory and hot-path profiling (Valgrind is external to Cargo)
+./scripts/profile.sh valgrind
+./scripts/profile.sh callgrind
 ```
+
+### Profiling
+
+The `profile_codec` example provides a deterministic, repeatable workload for
+frame and beacon encoding and decoding. Set `AONETWORK_PROFILE_ITERATIONS` to
+control the iteration count; it defaults to 100,000.
+
+On Linux or WSL, run `scripts/profile.sh valgrind` for a full heap and leak
+check, or `scripts/profile.sh callgrind` to produce
+`target/profiling/callgrind.out`. Windows users with Valgrind available can use
+`scripts/profile.ps1 -Tool Valgrind` or `scripts/profile.ps1 -Tool Callgrind`.
+Valgrind and Callgrind are Linux/WSL tools and are not Rust dependencies.
 
 Tests are `cargo test` only: Miri and the instruction counts run in CI, and callgrind profiling is opt-in.
 
 CI runs these commands on every PR and on `master`: fmt, clippy (`-D warnings`), tests (Linux, macOS, Windows; default and all features), `cargo doc` (`-D warnings`), cargo-deny, an MSRV build, miri and `cargo package`. On every PR a benchmark job counts the instructions each bench workload (codec, send queue, fragmentation and reassembly) executes under callgrind, for the base and the head, and fails if any grows by more than 5%; the counts are exact, so the limit cannot flake. The memory budget is checked by `cargo test`. The weekly 90-minute fuzz campaign runs in [aoheyra-fuzz](https://github.com/aoheyra/aoheyra-fuzz) from Saturday 18:30 UTC (Sunday 00:00 IST), starting from the seeds kept there; callgrind profiling runs on manual dispatch (`.github/workflows/`). The scenario suite (`tests/scenarios.rs`) runs with `cargo test` on fixed cases of 5, 23 and 50 nodes, under 2 minutes; every night at 02:00 IST it runs on 512 seeded topologies of 5 to 50 nodes. It checks the degree cap on every tick, one link per pair after a simultaneous start, churn, partition and heal, full-node avoidance, eviction hysteresis and an abusive peer; a failure names the seed and size it replays from.
-
-### Using sibling crates locally
-
-aoNetwork has no sibling dependencies. Downstream crates consume it by git tag (`tag = "v0.1.0"`); to develop against a local checkout, they use a documented `[patch]` override (see `aoMesh` and `aoheyra` READMEs and APP-01). Do not commit a `[patch]` section.
 
 ## Roadmap
 
