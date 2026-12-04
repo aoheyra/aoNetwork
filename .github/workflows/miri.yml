@@ -1,0 +1,61 @@
+name: Miri
+
+# Miri runs in its own workflow so path filters can apply to it alone (#111).
+# Markdown, docs/, workflow YAML under .github/workflows/ and LICENSE*-only
+# changes cannot change what Miri checks, so they do not start a run; YAML
+# elsewhere still does. This file re-includes itself so a change to the Miri
+# job is still exercised on its own PR. merge_group and manual runs bypass the
+# path filters but still respect the job condition below. Closing a pull
+# request starts a run in the same concurrency group, which cancels any Miri
+# run still in progress; the job itself skips the closed action.
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, closed]
+    paths:
+      - '**'
+      - '!**/*.md'
+      - '!docs/**'
+      - '!.github/workflows/*.yml'
+      - '!.github/workflows/*.yaml'
+      - '!**/LICENSE*'
+      - '.github/workflows/miri.yml'
+  push:
+    branches: [master]
+    paths:
+      - '**'
+      - '!**/*.md'
+      - '!docs/**'
+      - '!.github/workflows/*.yml'
+      - '!.github/workflows/*.yaml'
+      - '!**/LICENSE*'
+      - '.github/workflows/miri.yml'
+  merge_group:
+    types: [checks_requested]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+concurrency:
+  group: aoheyra/aoNetwork-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  miri:
+    if: github.event.action != 'closed'
+    name: Miri
+    runs-on: ubuntu-latest
+    env:
+      MIRIFLAGS: -Zmiri-disable-isolation
+    steps:
+      - name: checkout
+        uses: actions/checkout@v7
+      - name: install rust nightly
+        uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: miri
+      - name: miri test
+        run: cargo miri test --all-features
