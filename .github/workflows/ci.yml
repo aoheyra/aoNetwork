@@ -117,3 +117,18 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
       - name: cargo package
         run: cargo package
+
+  profiling:
+    name: Valgrind smoke
+    runs-on: ubuntu-latest
+    steps:
+      - name: checkout
+        uses: actions/checkout@v7
+      - name: install rust stable
+        uses: dtolnay/rust-toolchain@stable
+      - name: install valgrind
+        run: sudo apt-get update && sudo apt-get install --yes valgrind
+      - name: build profiling workload
+        run: cargo build --release --example profile_codec
+      - name: run valgrind memory smoke
+        run: AONETWORK_PROFILE_ITERATIONS=1000 valgrind --tool=memcheck --leak-check=full --show-leak-kinds=all --errors-for-leak-kinds=definite --error-exitcode=99 target/release/examples/profile_codec

@@ -165,7 +165,23 @@ cargo run --example sim_chat
 
 # Fuzzing (after NET-07; nightly toolchain)
 cargo +nightly fuzz run frame_decode
+
+# Linux: memory and hot-path profiling (Valgrind is external to Cargo)
+./scripts/profile.sh valgrind
+./scripts/profile.sh callgrind
 ```
+
+### Profiling
+
+The `profile_codec` example provides a deterministic, repeatable workload for
+frame and beacon encoding and decoding. Set `AONETWORK_PROFILE_ITERATIONS` to
+control the iteration count; it defaults to 100,000.
+
+On Linux or WSL, run `scripts/profile.sh valgrind` for a full heap and leak
+check, or `scripts/profile.sh callgrind` to produce
+`target/profiling/callgrind.out`. Windows users with Valgrind available can use
+`scripts/profile.ps1 -Tool Valgrind` or `scripts/profile.ps1 -Tool Callgrind`.
+Valgrind and Callgrind are Linux/WSL tools and are not Rust dependencies.
 
 CI runs these commands on every PR and on `master`: fmt, clippy (`-D warnings`), tests (Linux, macOS, Windows; default and all features), `cargo doc` (`-D warnings`), cargo-deny, an MSRV build, miri and `cargo package`. A seeded simulator suite (< 2 min) and a longer nightly run arrive with NET-09.
 
